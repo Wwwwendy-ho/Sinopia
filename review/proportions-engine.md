@@ -158,6 +158,12 @@ Held-out half, default options (percent):
 | FS2K planted detection >= 4% / >= 6% | 48.7 / 55.5 | 35.1 / 42.4 |
 | CUFS planted detection >= 4% / >= 6% | 66.7 / 71.9 | 58.3 / 65.0 |
 
+## Contour-Snapped Chin/Jaw & Stylised Widening (`bench/results/p3-face-jaw-goal_v5b_test.json`)
+
+- **Chin contour snapping (`DC.Ink.snapJawChin`)**: snaps the chin point along the facial midline to the drawing's actual outer ink stroke without altering `P.align()` / `frameOf()` (`snappedPoints` isolated from `FIT_NAMES`). Held-out CUFS chin gain rose from **0.395** (raw MediaPipe) to **0.855** (`n = 28` snapped), with **0.0%** clean control false alarms (`ctl = 0 / 41`) and **78.9%** core >= 4% detection (`128` cases).
+- **Jaw data ceiling**: CUFS portrait hair, collars, and neck shading adjacent to `jawLow`/`jawHigh` cap median jaw gain at **0.341** and cause false alarms when promoted, so `jaw_width` and `jaw_width_high` remain `possibleOnly: true`.
+- **Stylised noise cap (`ADAPT.M = 2.0`)**: held-out FS2K stylised faithful controls with any flag dropped from **24.1%** (raw/v2) to **10.1%** (`119` pairs).
+
 Calibration half after: FS2K any 21.8, 3+ 2.2; CUFS any 4.0. Other points on the curve (calibration half, FS2K any / mean detection >= 6% of FS2K and CUFS): 10% / 49, 15% / 52, 20% / 54, 25% / 58, 30% / 58. The chosen point sits at about 22-24% FS2K flags; it costs 13 points of FS2K detection and 7 of CUFS detection at >= 6%. Style Realistic reproduces the old behaviour (FS2K any 64%); Strict / Relaxed multiply tolerances by 0.72 / 2 as before (held-out: Strict FS2K any 51%, CUFS controls 17%; Relaxed detects 10% / 24%).
 
 **Pose.** Proxy = nose-tip offset over eye distance, 0.0091 per degree of yaw (synthetic yaw, CUFS). "Heads turned differently" threshold 0.15 -> 0.09: against a difference of 10 degrees or more it catches 92% (calibration half) at 5% false alarms (0.10: 76% / 1.2%; 0.08: 98% / 12%); FS2K natural pairs warn 1.4%. New warning `head_turned_far` when either head is beyond 0.25 (about 27 degrees; FS2K natural 6.9%). Either warning marks width items approximate and the panel shows it boxed. Widths are compensated with cos(yaw) from the proxy (sin(yaw) = proxy / 0.52): on synthetic yaw of 20 degrees width flags fell 16 -> 10% (calibration) and 33 -> 28% (held-out); at 30 degrees and on one-sided squash it does not help (100% flagged, marked approximate). The synthetic yaw only reaches about 12 degrees on the real landmarker, so the 25 degree trigger is extrapolated.

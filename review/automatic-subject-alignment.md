@@ -44,3 +44,8 @@ The geometry tests check known transforms for faces, a deliberately misplaced mo
 The supplied real drawing/reference pair detects faces in both images, fits all nine feature anchors, and applies an approximate facial alignment in either upload order. The earlier synthetic structural test still recovers known scale/rotation with incomplete marks, including the approximate 25%-complete case, and rejects a blank drawing.
 
 This is best effort. Very faint or unfinished faces, strong perspective differences, occlusion, large head turns and complex backgrounds can prevent detection or produce imperfect landmarks. Clear-boundary geometry does not identify every object in a cluttered photograph. Cold model loading and CPU inference add time, especially on older phones. No claim is made of physical iPhone testing or universal matching accuracy.
+
+## Non-Face Chamfer Alignment Fallback (`bench/results/p3-align-nonface-goal_v4.json`)
+
+- `align.js` (`chamferCore` / `estimateChamfer`) + `subjects.js`: when no face is found and both `fitRound`/`fitSilhouette` and structural edge matching are uncertain, Sinopia runs a multi-scale 2-pass Chamfer distance-transform alignment over NMS-cleaned edge maps (`confident: false`, offered-only).
+- Held-out verification: **100% (`24/24`)** offered within 5% scale error on synthetic still-life/architecture and sketchified non-face pairs (`wrongApplied = 0`), and **0%** (`0/50`) Chamfer applications on held-out CUFS + FS2K portraits.

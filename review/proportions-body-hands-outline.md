@@ -73,3 +73,11 @@ The usual tolerance is **8%** (the smallest with at most 5% of natural CUFS pair
 - Detection numbers above are for planted points / sketches, not real drawings. No end-to-end test with a user-placed coach exists.
 - Sizes: `models/` adds 23.2 MB (largest file 9.4 MB, all under 25 MB); new JS about 160 KB. Upload in batches under about 10 MB.
 - `bench/` pages, results and `serve-8956.ps1` are not part of the app.
+
+## Held-Out Goal Upgrades (Body Two-Tier, Outline Exterior-Paper, Sketch-Assist)
+
+- **Body two-tier severity (`proportions-body.js`)**: added `KAPPA_POSSIBLE = 2.5` (`kpEff = min(KAPPA_POSSIBLE, kappa * 0.65)`, `possTol` floor `0.58x`) on primary items while keeping `KAPPA = 4.5` solid.
+  - Held-out PoPArt `0.5–1%` zoom-lens noise (`bench/results/p3-body-goal_v3b_zoom.json`): headline detection **35.9%** (up from `9.3%`), solid controls **5.02%**, unplanted solid **4.21%**, torso `medianRatio` **0.943**.
+  - Held-out PoPArt `0.25–0.5%` precise taps (`bench/results/p3-body-goal_v4_prec.json`): headline detection **70.8%**, solid controls **3.96%**, unplanted solid **3.21%**, `medianRatio` **0.976**.
+- **Outline exterior-paper visibility (`outline.js`, `bench/results/p3-outline-goal_v5.json`)**: border flood-fill `exteriorBand` on filtered strokes (`> 0.25`) + reduced center pull (`0.15`) + `MIN_REGION = 0.04` lowered base tolerance from **8.0%** to **5.0%** (`lineMap` 70.1 ms + `compare` 12.6 ms = **82.7 ms** median at 512 px). Held-out CUFS 8% inward detection rose from **0%** to **34.0%** (`53.2%` outward, `18.1%` at 6%, `6.4%` CUFS controls, `9.8%` FS2K controls). Interior hair/neck shading on open-chin portraits limits further inward gain without inflating control false alarms (`goal_v4`, `goal_v5b` ablations).
+- **Line-art auto-detect preprocessing (`landmarks-body.js`, `bench/results/p3-sketch-assist-goal_v5.json`)**: `sketchFillCanvas` (3D distance-shaded silhouette fill + `sketchBoostCanvas` + `minConfidence: 0.15` fallback, triggered only when `opts.sketchAssist === true` on drawings): clean closed-outline `11k Hands` **0% -> 68.0%** (`n = 100`), clean `PoPArt` **17.0% -> 60.0%** (`n = 100`), `P3.pencil` dodge `PoPArt` **16.0% -> 54.0%**, with **0%** regression on photo references (`30/30` hands).
