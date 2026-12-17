@@ -478,6 +478,11 @@
       if (cancelled) return cancelledResult();
       if (!st) return structural(moving, fixed, p => report(.4 + p * .6), structOptions);
       const features = structFeatures(st, context.mf, context.ff, mv, fv), verdict = decideStructural(st, features, context.conflict);
+      if (!verdict.confident && !verdict.approximate && !context.mf && !context.ff && A.estimateChamfer) {
+        const ch = await A.estimateChamfer(moving, fixed, p => report(.85 + p * .15), structOptions).catch(() => null);
+        if (cancelled) return cancelledResult();
+        if (ch && ch.approximate) { report(1); return ch; }
+      }
       report(1);
       return { ...st, confident: verdict.confident, approximate: verdict.approximate, method: 'structural', why: verdict.why,
         evidence: { struct: { c: +!!st.confident, a: +!!st.approximate, ncc: r3(st.ncc), psr: r3(st.psr), conflict: +context.conflict, ...features } } };

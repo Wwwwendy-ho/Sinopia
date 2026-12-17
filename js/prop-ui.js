@@ -45,7 +45,7 @@
     open: false, sel: null, hover: null, edit: false, placing: null, explain: false, expanded: false, sheet: 'half',
     analysis: null, frozen: false, loading: false, pending: 0, lmStatus: 'idle', detectError: false,
     saved: null, blend: false, hits: { drawing: [], reference: [] }, seen: new Set(), facesBoth: false, bgTimer: 0, announced: '', drag: null,
-    tab: 'all', modeRes: null, hoverHeads: false, outlineBusy: false,
+    tab: 'all', modeRes: null, hoverHeads: false, outlineBusy: false, loupeZoom: 5, loupeSnap: false, attemptStats: new Map(),
   };
   const cache = new WeakMap(); // source canvas -> Map(orientKey -> entry)
   const els = {}; // panel elements
@@ -97,6 +97,7 @@
         e.faces = res.faces || [];
         e.normalised = norm;
         e.regions = e.faces.map((f) => { try { return prep && f.detector === 'mediapipe' ? DC.Ink.regions(prep, f.points) : null; } catch (_) { return null; } });
+        e.snapped = e.faces.map((f) => { try { return prep && f.detector === 'mediapipe' && DC.Ink.snapJawChin ? DC.Ink.snapJawChin(prep, f.points) : null; } catch (_) { return null; } });
         if (prep) { e.stats = { noiseRel: prep.noiseRel, faint: prep.faint, range: prep.range }; prep.g = null; }
         S.pickKey = null;
         e.detector = res.detector;
@@ -194,6 +195,11 @@
       fs = P.features(face.points, face.detector);
       const miss = slot === 'drawing' && e.regions && e.regions[idx] ? e.regions[idx].missing : [];
       if (miss && miss.length) fs = P.withoutRegions(fs, miss); // regions with no drawing: the face finder invented those points
+      const sn = slot === 'drawing' && e.snapped && e.snapped[idx];
+      if (sn && sn.points && !fs.flipped) {
+        fs.snappedPoints = sn.points;
+        fs.snapped = sn.snapped;
+      }
     }
     if (slot === 'drawing') S.unfinished = (fs && fs.dropped) || [];
     if (fs && p && p.edits) for (const [name, v] of Object.entries(p.edits)) if (fs.points[name] !== undefined && v && Number.isFinite(v.x)) fs.points[name] = { x: v.x, y: v.y };
@@ -343,7 +349,7 @@
     const s = st();
     return { size: s.sizeHand || 'auto', pin: s.pinHand || 'auto', matchTilt: !!s.matchTilt };
   }
-  function outlineOf(al, bodyPoints) {
+  function outlineOf(al, bodyPoints, facePoints) {
     const O = DC.Outline; if (!O || !al || !al.ok) return null;
     const dE = entryFor(A.layers.drawing), rE = entryFor(A.layers.reference);
     if (!dE || !rE || !dE.lines) return null;
@@ -353,6 +359,7 @@
     try {
       return O.analyse({
         reference: refArg, drawing: { lines: dE.lines }, alignment: al, bodyPoints,
+        outlineScope: st().outlineScope || 'full', facePoints,
         seed: seedRef ? { reference: seedRef } : undefined,
         tolerance: st().tolerance, style: st().style,
       });
@@ -438,7 +445,9 @@
       if (st().grid) { try { a.grid = P.distortionGrid(D, R, al); } catch (_) { a.grid = null; } }
       const faceView = buildView(report, a);
       faceView.rows.forEach((r) => { r.section = 'face'; r.rankScore = Math.abs(r.primary.value) / (r.primary.tolerance || 1); });
-      const outRep = outlineOf(al, null);
+      const rE = entryFor(A.layers.reference);
+      const refFacePts = rE && rE.faces && rE.faces[0] && rE.faces[0].detector === 'mediapipe' ? rE.faces[0].points : null;
+      const outRep = outlineOf(al, null, refFacePts);
       const outRows = buildOutlineRows(outRep, a);
       const bySec = { face: faceView.rows, outline: outRows };
       const allRows = combineAllRows(bySec, a);
@@ -447,6 +456,7 @@
       a.view = { rows: (S.tab === 'outline' ? outRows : S.tab === 'face' ? faceView.rows : allRows), close: faceView.close, bySec };
       a.view.rows.forEach((r, i) => { r.n = i + 1; });
       S.analysis = a;
+      recordAttempt(a);
       return a;
     }
     if (mode === 'half' || mode === 'full') {
@@ -470,6 +480,7 @@
       activeRows.forEach((r, i) => { r.n = i + 1; });
       a.view = { rows: activeRows, close: report.close || [], bySec };
       S.analysis = a;
+      recordAttempt(a);
       return a;
     }
     if (mode === 'hand') {
@@ -492,6 +503,7 @@
       activeRows.forEach((r, i) => { r.n = i + 1; });
       a.view = { rows: activeRows, close: report.close || [], bySec };
       S.analysis = a;
+      recordAttempt(a);
       return a;
     }
     // 'other': outline-only (using current layer alignment between drawing and reference)
@@ -507,6 +519,7 @@
     a.sections = { all: outRows, outline: outRows };
     a.view = { rows: outRows, close: [], bySec: { outline: outRows } };
     S.analysis = a;
+    recordAttempt(a);
     return a;
   }
   const rowById = (id) => (S.analysis && S.analysis.ok && S.analysis.view.rows.find((r) => r.id === id)) || null;
@@ -642,7 +655,7 @@
     if (e.pose !== undefined && !force) return e.pose;
     S.pending++;
     try {
-      const res = await LM.pose(orientedCanvas(L));
+      const res = await LM.pose(orientedCanvas(L), { sketchAssist: slot === 'drawing' });
       e.pose = res.poses && res.poses[0] ? res.poses[0] : null;
       e.poseCount = res.poses ? res.poses.length : 0;
     } catch (_) { e.pose = null; e.poseCount = 0; }
@@ -655,7 +668,7 @@
     if (e.hand !== undefined && !force) return e.hand;
     S.pending++;
     try {
-      const res = await LM.hands(orientedCanvas(L));
+      const res = await LM.hands(orientedCanvas(L), { sketchAssist: slot === 'drawing' });
       e.hands = res.hands || [];
       e.hand = e.hands[0] || null;
     } catch (_) { e.hands = []; e.hand = null; }
@@ -920,11 +933,16 @@
     els.modeRow = h('div', { class: 'prop-pick prop-pick-mode' }, h('span', { class: 'prop-pick-lab', text: tk('mode.label') }), els.mode.chip);
     els.pinRow = h('div', { class: 'prop-pick' }, h('span', { class: 'prop-pick-lab', text: tk('pin.label') }), els.pin.chip);
     els.sizeRow = h('div', { class: 'prop-pick' }, h('span', { class: 'prop-pick-lab', text: tk('size.label') }), els.size.chip);
-    els.handSideRow = h('div', { class: 'prop-pick prop-hand-side', hidden: true }, h('span', { class: 'prop-pick-lab', text: tk('hand.side.label') }), els.handSide.chip);
-    els.pickers = h('div', { class: 'prop-pickers' }, els.modeRow, els.pinRow, els.sizeRow, els.handSideRow);
+      els.handSideRow = h('div', { class: 'prop-pick prop-hand-side', hidden: true }, h('span', { class: 'prop-pick-lab', text: tk('hand.side.label') }), els.handSide.chip);
+    els.outlineScope = sel('prop-outline-scope', 'outline.scope.label', ['full', 'face'], setOutlineScope, 'outline.scope.label');
+    for (const o of els.outlineScope.opts) els.outlineScope.select.append(h('option', { value: o, text: tk('outline.scope.' + o) }));
+    els.outlineScope.lab.textContent = tk('outline.scope.label') + ':';
+    els.outlineScopeRow = h('div', { class: 'prop-pick', hidden: true }, h('span', { class: 'prop-pick-lab', text: tk('outline.scope.label') }), els.outlineScope.chip);
+    els.pickers = h('div', { class: 'prop-pickers' }, els.modeRow, els.handSideRow);
     els.lock = h('p', { class: 'prop-note prop-lock', hidden: true });
     els.status = h('div', { class: 'prop-status' });
     // result
+    els.retakeDiff = h('div', { class: 'prop-retake-diff', hidden: true });
     els.count = h('div', { class: 'prop-count' });
     els.tabs = h('div', { class: 'prop-tabs', role: 'tablist', hidden: true });
     els.list = h('ul', { class: 'prop-list', 'aria-label': tk('list.label') });
@@ -940,7 +958,7 @@
       h('p', { class: 'prop-note', text: tk('outline.legend.note') }));
     els.closeEnough = h('p', { class: 'prop-close-enough' });
     els.none = h('p', { class: 'prop-none' });
-    els.result = h('div', { class: 'prop-result' }, els.count, els.tabs, els.list, els.more, els.headsRow, els.fingerChart, els.outlineLegend, els.none, els.closeEnough);
+    els.result = h('div', { class: 'prop-result' }, els.retakeDiff, els.count, els.tabs, els.list, els.more, els.headsRow, els.fingerChart, els.outlineLegend, els.none, els.closeEnough);
     // show
     const chip = (k, tkKey = k) => h('button', { type: 'button', class: 'btn small prop-toggle', 'aria-pressed': 'false', 'data-tip': tk(tkKey + '.tip'), 'data-key': k === 'grid' ? 'Shift+G' : null, onclick: () => toggleShow(k) }, h('span', { text: tk(tkKey) }));
     els.tArrows = chip('arrows'); els.tPoints = chip('points'); els.tSkeleton = chip('skeleton'); els.tKnuckles = chip('knuckles'); els.tOutline = chip('outlineBand', 'outline_band'); els.tGrid = chip('grid');
@@ -970,12 +988,15 @@
     els.bReset = h('button', { type: 'button', class: 'btn small', 'data-tip': tk('reset.tip'), onclick: () => resetPoints(), text: tk('reset') });
     els.cTilt = h('input', { type: 'checkbox', id: 'prop-tilt', onchange: (e) => setTilt(e.target.checked) });
     els.tilt = h('label', { class: 'prop-check', for: 'prop-tilt', 'data-tip': tk('tilt.tip') }, els.cTilt, h('span', { text: tk('tilt') }));
-    els.actions = h('div', { class: 'prop-actions' }, h('div', { class: 'prop-btns' }, els.bEdit, els.bReset), els.tilt);
+    els.actions = h('div', { class: 'prop-actions' }, h('div', { class: 'prop-btns' }, els.bEdit, els.bReset));
+    els.tune = h('details', { class: 'prop-tune' },
+      h('summary', { text: tk('tune.label') }),
+      h('div', { class: 'prop-tune-body' }, els.pinRow, els.sizeRow, els.tolWrap, els.styleWrap, els.outlineScopeRow, els.tilt));
     els.pose = h('p', { class: 'prop-pose' });
     els.largest = h('p', { class: 'prop-note', text: tk('largest'), hidden: true });
     els.proxies = h('div', { class: 'prop-proxies', role: 'group', 'aria-label': tk('points.group') });
     els.foot = h('p', { class: 'prop-foot', text: tk('footnote') });
-    els.tools = h('div', { class: 'prop-tools' }, els.show, els.tolWrap, els.styleWrap, els.actions);
+    els.tools = h('div', { class: 'prop-tools' }, els.show, els.actions, els.tune);
     els.scroll = h('div', { class: 'prop-scroll' }, els.intro, els.explain, els.pickers, els.lock, els.status, els.mirror, els.unf, els.result, els.proxies, els.tools, els.pose, els.styleNote, els.largest, els.foot);
     root.append(h('i', { class: 'prop-tape', 'aria-hidden': 'true' }), els.grab, h('header', { class: 'prop-head' }, els.title, h('span', { class: 'prop-head-btns' }, els.help, els.closeBtn)), els.scroll, els.live);
     // phone sheet: three heights
@@ -1003,6 +1024,8 @@
     // the manual coach and the edit strip
     els.coach = h('div', { class: 'dot-coach prop-coach', role: 'region', 'aria-label': tk('coach.title'), hidden: true },
       h('div', { class: 'coach-head' }, h('strong', { class: 'coach-step' }), h('span', { class: 'coach-btns' },
+        h('button', { type: 'button', class: 'btn small', 'data-coach': 'zoom', 'aria-label': tk('loupe.zoom'), onclick: () => cycleLoupeZoom() }, h('span', { text: '5×' })),
+        h('button', { type: 'button', class: 'btn small', 'data-coach': 'snap', 'aria-pressed': 'false', onclick: () => toggleLoupeSnap() }, h('span', { text: tk('loupe.snap') })),
         h('button', { type: 'button', class: 'btn small', 'data-coach': 'back', onclick: () => placingBack() }, icon('i-chev-left'), h('span', { class: 'lbl', text: tk('coach.back') })),
         h('button', { type: 'button', class: 'btn small', 'data-coach': 'skip', hidden: true, onclick: () => placingSkip() }, h('span', { text: tk('coach.skip') })),
         h('button', { type: 'button', class: 'btn small primary', 'data-coach': 'done', hidden: true, onclick: () => finishPlacing() }, h('span', { text: tk('coach.done_early') })),
@@ -1088,6 +1111,15 @@
     els.modeRow.hidden = pairsMode;
     els.pinRow.hidden = els.sizeRow.hidden = pairsMode || mode === 'other';
     els.handSideRow.hidden = pairsMode || mode !== 'hand';
+    const rE = entryFor(A.layers.reference);
+    const hasMpFace = !!(rE && rE.faces && rE.faces[0] && rE.faces[0].detector === 'mediapipe');
+    if (els.outlineScopeRow) {
+      els.outlineScopeRow.hidden = pairsMode || mode !== 'face' || !hasMpFace;
+      const sc = st().outlineScope || 'full';
+      els.outlineScope.select.value = sc;
+      els.outlineScope.val.textContent = tk('outline.scope.' + sc);
+    }
+    if (els.tune) els.tune.hidden = pairsMode && mode !== 'other';
   }
 
   /** Everything dynamic in the panel: pickers, status cards, count, list, toggles. Cheap; called after any change. */
@@ -1378,7 +1410,43 @@
     els.outlineLegend.hidden = !showOut;
   }
 
+  function setOutlineScope(v) {
+    st().outlineScope = v === 'face' ? 'face' : 'full';
+    A.scheduleSave();
+    recompute({ frozen: true }); renderPanel(); A.requestRender();
+  }
+  function recordAttempt(a) {
+    if (!a || !a.ok || !A.retakeInfo) return;
+    const info = A.retakeInfo();
+    if (!info || !info.activeId || info.showingPrev) return;
+    const n = (a.sections && a.sections.all ? a.sections.all.length : a.view.rows.length);
+    S.attemptStats.set(info.activeId, { count: n, index: info.index });
+  }
+  function renderRetakeDiff() {
+    if (!els.retakeDiff || !A.retakeInfo) return;
+    const info = A.retakeInfo();
+    if (!info || info.total < 2 || !info.prevId) { els.retakeDiff.hidden = true; return; }
+    const curS = S.attemptStats.get(info.activeId), prevS = S.attemptStats.get(info.prevId);
+    els.retakeDiff.hidden = false;
+    els.retakeDiff.className = 'prop-retake-diff';
+    els.retakeDiff.textContent = '';
+    let txt;
+    if (curS && prevS) {
+      txt = tk('retake.diff', { cur: info.index, prev: Math.max(1, info.index - 1), before: prevS.count, after: curS.count });
+      if (curS.count < prevS.count) els.retakeDiff.classList.add('is-better');
+      else if (curS.count > prevS.count) els.retakeDiff.classList.add('is-worse');
+    } else {
+      txt = tk('retake.attempt', { cur: info.index, total: info.total });
+    }
+    els.retakeDiff.append(h('span', { text: txt }), h('button', {
+      type: 'button', class: 'btn small',
+      onclick: () => { if (A.togglePrev) { A.togglePrev(); renderRetakeDiff(); } },
+      text: tk(info.showingPrev ? 'retake.returning' : 'retake.compare'),
+    }));
+  }
+
   function renderResult(a) {
+    renderRetakeDiff();
     renderTabs(a);
     const rows = a.view.rows, cap = S.tab === 'all' ? MAX_ROWS : 10, shown = S.expanded ? rows : rows.slice(0, cap);
     const tolName = tk('tol.' + st().tolerance);
@@ -1513,6 +1581,9 @@
     els.coach.querySelector('.coach-step').textContent = tk(titleKey);
     els.coach.querySelector('.coach-text').textContent = coachText();
     els.coach.querySelector('[data-coach="back"]').hidden = sd;
+    const zb = els.coach.querySelector('[data-coach="zoom"]'), sb = els.coach.querySelector('[data-coach="snap"]');
+    if (zb) { zb.hidden = sd; zb.querySelector('span').textContent = S.loupeZoom + '×'; }
+    if (sb) { sb.hidden = sd; sb.setAttribute('aria-pressed', S.loupeSnap ? 'true' : 'false'); }
     const canSkip = !pr && !sd && (p.kind === 'body' || (p.kind === 'hand' ? p.i >= 3 : p.i >= 2));
     els.coach.querySelector('[data-coach="skip"]').hidden = !canSkip;
     const placedCount = p.pts ? Object.keys(p.pts).length : 0;
@@ -1534,6 +1605,11 @@
     if (!p) return false;
     if (!overlay() && paneSlot !== p.slot) { A.toast(coachText()); return true; }
     const L = A.layers[p.slot], sz = sizeOfSlot(p.slot);
+    if (S.loupeSnap && p.kind !== 'seed') {
+      const r = A.panes[paneSlot].el.getBoundingClientRect();
+      const sn = snapEdgeOffset(paneSlot, { x: x + r.width / 2, y: y + r.height / 2 });
+      if (sn) { x += sn.dx; y += sn.dy; }
+    }
     const o = fromLp(L, { width: 0, height: 0 }, x, y); // pane-centred input: pane size cancels
     const pt = { x: o.x + sz.w / 2, y: o.y + sz.h / 2 };
     if (pt.x < 0 || pt.y < 0 || pt.x > sz.w || pt.y > sz.h) return true;
@@ -2046,6 +2122,15 @@
     body.addEventListener('pointerdown', (e) => onDown(slot, e), true);
     body.addEventListener('pointermove', (e) => onHover(slot, e));
     body.addEventListener('pointerleave', () => { hideBubble(); setCursor(slot, false); if (S.placing) els.loupe.hidden = true; });
+    body.addEventListener('wheel', (e) => {
+      if (!S.open || !S.placing || e.ctrlKey || e.metaKey) return;
+      if (!overlay() && slot !== S.placing.slot) return;
+      e.preventDefault(); e.stopPropagation();
+      const levels = [5, 8, 10], idx = levels.indexOf(S.loupeZoom || 5);
+      const next = e.deltaY < 0 ? levels[Math.min(levels.length - 1, idx + 1)] : levels[Math.max(0, idx - 1)];
+      if (next !== S.loupeZoom) { S.loupeZoom = next; renderCoach(); }
+      drawLoupeAt(slot, e);
+    }, { passive: false, capture: true });
   }
   const setCursor = (slot, on) => { A.panes[slot].canvas.style.cursor = on ? 'move' : ''; };
 
@@ -2205,14 +2290,50 @@
     const top = a.view.rows[0] ? a.view.rows[0].text : '';
     if (top && top !== S.announcedTop) { S.announcedTop = top; els.live.textContent = ''; setTimeout(() => { els.live.textContent = tk('announce.one', { sentence: top }); }, 30); }
   }
+  function cycleLoupeZoom() {
+    const levels = [5, 8, 10], idx = levels.indexOf(S.loupeZoom || 5);
+    S.loupeZoom = levels[(idx + 1) % levels.length];
+    renderCoach();
+  }
+  function toggleLoupeSnap() {
+    S.loupeSnap = !S.loupeSnap;
+    renderCoach();
+    A.toast(tk(S.loupeSnap ? 'loupe.snap.on' : 'loupe.snap.off'));
+  }
+  function snapEdgeOffset(slot, q) {
+    const pane = A.panes[slot], cv = pane && pane.canvas;
+    if (!cv || !cv.width || !cv.height) return null;
+    const k = pane.dpr || 1, r = 6, cx = Math.round(q.x * k), cy = Math.round(q.y * k), rk = Math.max(4, Math.round(r * k));
+    const x0 = Math.max(1, cx - rk), y0 = Math.max(1, cy - rk), x1 = Math.min(cv.width - 2, cx + rk), y1 = Math.min(cv.height - 2, cy + rk);
+    const w = x1 - x0 + 3, h = y1 - y0 + 3;
+    if (w < 4 || h < 4) return null;
+    let d;
+    try { d = cv.getContext('2d', { willReadFrequently: true }).getImageData(x0 - 1, y0 - 1, w, h).data; } catch (_) { return null; }
+    const lum = (lx, ly) => { const i = (ly * w + lx) * 4; return 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; };
+    let best = 28, bestDx = 0, bestDy = 0;
+    for (let yy = 1; yy < h - 1; yy++) for (let xx = 1; xx < w - 1; xx++) {
+      const gx = Math.abs(lum(xx + 1, yy) - lum(xx - 1, yy)), gy = Math.abs(lum(xx, yy + 1) - lum(xx, yy - 1));
+      const g = gx + gy;
+      if (g > best) { best = g; bestDx = (x0 - 1 + xx) / k - q.x; bestDy = (y0 - 1 + yy) / k - q.y; }
+    }
+    return best > 28 ? { dx: bestDx, dy: bestDy } : null;
+  }
   function drawLoupe(d, e) { drawLoupeAt(d.slot, e); }
   function drawLoupeAt(slot, e) {
-    const pane = A.panes[slot], q = localPt(slot, e), k = pane.dpr, Sz = 44.8, ctx = els.loupe.getContext('2d');
+    const pane = A.panes[slot], q = localPt(slot, e), k = pane.dpr, z = S.loupeZoom || 5, Sz = 224 / z, ctx = els.loupe.getContext('2d');
     ctx.fillStyle = '#7f7d79'; ctx.fillRect(0, 0, 224, 224);
-    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingEnabled = z < 8;
     for (const cv of [pane.canvas, marks[slot]]) { try { ctx.drawImage(cv, (q.x - Sz / 2) * k, (q.y - Sz / 2) * k, Sz * k, Sz * k, 0, 0, 224, 224); } catch (_) { /* nothing to show */ } }
     ctx.lineCap = 'round';
     for (const [w, c] of [[5, 'rgba(255,255,255,.85)'], [2.4, VERMILION]]) { ctx.lineWidth = w; ctx.strokeStyle = c; ctx.beginPath(); ctx.moveTo(112, 40); ctx.lineTo(112, 98); ctx.moveTo(112, 126); ctx.lineTo(112, 184); ctx.moveTo(40, 112); ctx.lineTo(98, 112); ctx.moveTo(126, 112); ctx.lineTo(184, 112); ctx.stroke(); }
+    const sn = S.loupeSnap ? snapEdgeOffset(slot, q) : null;
+    if (sn) {
+      ctx.strokeStyle = '#1b6e8c'; ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.arc(112 + sn.dx * z, 112 + sn.dy * z, 7, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(28,26,23,.76)'; ctx.beginPath(); ctx.roundRect(74, 192, 76, 22, 11); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '600 12px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(z + '×' + (S.loupeSnap ? ' · ' + tk('loupe.snap') : ''), 112, 203);
     const vv = window.visualViewport, vw = vv ? vv.width : innerWidth, vh = vv ? vv.height : innerHeight;
     const x = clamp(e.clientX, 62, vw - 62);
     const y = clamp(e.clientY < 130 ? e.clientY + 80 : e.clientY - 80, 62, vh - 62);

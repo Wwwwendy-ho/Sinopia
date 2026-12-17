@@ -416,6 +416,284 @@
     return { data, w, h, k: bw / w };
   }
 
+  /**
+   * Multi-scale Chamfer distance-transform matcher on NMS-cleaned edge maps.
+   * Always returns `confident: false` (offered-only); never silently applied.
+   */
+  function chamferCore(moving, fixed, report, opts = {}) {
+    const MAX_ROT = Math.max(0, Number(opts.maxRotation) || 0);
+    const SCALE_OCTAVE_STEPS = 8;
+    const SCALE_RANGE = 16;
+    const ROT_STEP = (2.5 * Math.PI) / 180;
+    const ROT_RANGE = MAX_ROT > 0 ? Math.max(1, Math.round(MAX_ROT / ROT_STEP)) : 0;
+
+    function halve(img) {
+      const w = img.w >> 1, h = img.h >> 1;
+      const out = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = 2 * y * img.w + 2 * x;
+          out[y * w + x] = 0.25 * (img.data[i] + img.data[i + 1] + img.data[i + img.w] + img.data[i + img.w + 1]);
+        }
+      }
+      return { data: out, w, h, k: img.k * 2 };
+    }
+
+    function edgeMap(img) {
+      const { data, w, h } = img, n = w * h;
+      const gx = new Float32Array(n), gy = new Float32Array(n), mag = new Float32Array(n);
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x < w - 1; x++) {
+          const i = y * w + x;
+          const dx = (data[i + 1 - w] + 2 * data[i + 1] + data[i + 1 + w]) - (data[i - 1 - w] + 2 * data[i - 1] + data[i - 1 + w]);
+          const dy = (data[i + w - 1] + 2 * data[i + w] + data[i + w + 1]) - (data[i - w - 1] + 2 * data[i - w] + data[i - w + 1]);
+          gx[i] = dx; gy[i] = dy; mag[i] = Math.hypot(dx, dy);
+        }
+      }
+      const nms = new Float32Array(n), vals = [];
+      for (let y = 2; y < h - 2; y++) {
+        for (let x = 2; x < w - 2; x++) {
+          const i = y * w + x, m = mag[i];
+          if (m <= 1e-4) continue;
+          const ax = Math.abs(gx[i]), ay = Math.abs(gy[i]);
+          let m1 = 0, m2 = 0;
+          if (ax > ay * 2.414) { m1 = mag[i - 1]; m2 = mag[i + 1]; }
+          else if (ay > ax * 2.414) { m1 = mag[i - w]; m2 = mag[i + w]; }
+          else if (gx[i] * gy[i] > 0) { m1 = mag[i - w - 1]; m2 = mag[i + w + 1]; }
+          else { m1 = mag[i - w + 1]; m2 = mag[i + w - 1]; }
+          if (m >= m1 && m >= m2) { nms[i] = m; vals.push(m); }
+        }
+      }
+      vals.sort((a, b) => a - b);
+      const p95 = vals.length ? vals[Math.floor(vals.length * 0.95)] : 1;
+      const thr = Math.max(0.05, 0.22 * p95);
+      const bin = new Uint8Array(n);
+      for (let i = 0; i < n; i++) if (nms[i] >= thr) bin[i] = 1;
+      return { bin, w, h, k: img.k };
+    }
+
+    function chamferDT(bin, w, h) {
+      const dt = new Float32Array(w * h);
+      for (let i = 0; i < w * h; i++) dt[i] = bin[i] ? 0 : 1e6;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (!dt[i]) continue;
+          let v = dt[i];
+          if (x > 0) v = Math.min(v, dt[i - 1] + 1);
+          if (y > 0) {
+            v = Math.min(v, dt[i - w] + 1);
+            if (x > 0) v = Math.min(v, dt[i - w - 1] + 1.414);
+            if (x < w - 1) v = Math.min(v, dt[i - w + 1] + 1.414);
+          }
+          dt[i] = v;
+        }
+      }
+      for (let y = h - 1; y >= 0; y--) {
+        for (let x = w - 1; x >= 0; x--) {
+          const i = y * w + x;
+          let v = dt[i];
+          if (x < w - 1) v = Math.min(v, dt[i + 1] + 1);
+          if (y < h - 1) {
+            v = Math.min(v, dt[i + w] + 1);
+            if (x < w - 1) v = Math.min(v, dt[i + w + 1] + 1.414);
+            if (x > 0) v = Math.min(v, dt[i + w - 1] + 1.414);
+          }
+          dt[i] = v;
+        }
+      }
+      return dt;
+    }
+
+    function edgeToSurf(e, sigma, isSurface) {
+      const { bin, w, h } = e, out = new Float32Array(w * h);
+      if (!isSurface) {
+        let sum = 0;
+        for (let i = 0; i < w * h; i++) { out[i] = bin[i]; sum += bin[i]; }
+        const m = sum / (w * h);
+        for (let i = 0; i < w * h; i++) out[i] -= m;
+        return { data: out, w, h };
+      }
+      const dt = chamferDT(bin, w, h), inv2s2 = 1 / (2 * sigma * sigma);
+      let sum = 0;
+      for (let i = 0; i < w * h; i++) { const v = Math.exp(-(dt[i] * dt[i]) * inv2s2); out[i] = v; sum += v; }
+      const m = sum / (w * h);
+      for (let i = 0; i < w * h; i++) out[i] -= m;
+      return { data: out, w, h, dt };
+    }
+
+    function fft2(re, im, N, invert) {
+      const bits = Math.round(Math.log2(N));
+      function fft1(ar, ai, stride, offset) {
+        for (let i = 0; i < N; i++) {
+          let j = 0;
+          for (let b = 0; b < bits; b++) if ((i >> b) & 1) j |= 1 << (bits - 1 - b);
+          if (j > i) {
+            const p = offset + i * stride, q = offset + j * stride;
+            let t = ar[p]; ar[p] = ar[q]; ar[q] = t;
+            t = ai[p]; ai[p] = ai[q]; ai[q] = t;
+          }
+        }
+        const sign = invert ? 1 : -1;
+        for (let size = 2; size <= N; size <<= 1) {
+          const half = size >> 1, ang = (sign * 2 * Math.PI) / size;
+          const wpr = Math.cos(ang), wpi = Math.sin(ang);
+          for (let start = 0; start < N; start += size) {
+            let wr = 1, wi = 0;
+            for (let k = 0; k < half; k++) {
+              const p = offset + (start + k) * stride, q = p + half * stride;
+              const tr = wr * ar[q] - wi * ai[q], ti = wr * ai[q] + wi * ar[q];
+              ar[q] = ar[p] - tr; ai[q] = ai[p] - ti;
+              ar[p] += tr; ai[p] += ti;
+              const nr = wr * wpr - wi * wpi; wi = wr * wpi + wi * wpr; wr = nr;
+            }
+          }
+        }
+        if (invert) for (let i = 0; i < N; i++) { ar[offset + i * stride] /= N; ai[offset + i * stride] /= N; }
+      }
+      for (let y = 0; y < N; y++) fft1(re, im, 1, y * N);
+      for (let x = 0; x < N; x++) fft1(re, im, N, x);
+    }
+
+    function warp(feat, s, theta, P, out) {
+      out.fill(0);
+      const { data: src, w, h } = feat;
+      const hw = w / 2, hh = h / 2, c = Math.cos(theta) / s, sn = Math.sin(theta) / s;
+      let energy = 0;
+      for (let y = 0; y < P; y++) {
+        const dy = y - P / 2;
+        for (let x = 0; x < P; x++) {
+          const dx = x - P / 2;
+          const sx = c * dx + sn * dy + hw, sy = -sn * dx + c * dy + hh;
+          if (sx < 0 || sy < 0 || sx >= w - 1 || sy >= h - 1) continue;
+          const x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0, i = y0 * w + x0;
+          const v = (src[i] * (1 - fx) + src[i + 1] * fx) * (1 - fy) + (src[i + w] * (1 - fx) + src[i + w + 1] * fx) * fy;
+          out[y * P + x] = v; energy += v * v;
+        }
+      }
+      return energy;
+    }
+
+    function makeLevel(movF, fixF, P) {
+      const n2 = P * P, Fr = new Float64Array(n2), Fi = new Float64Array(n2);
+      const fixEnergy = warp(fixF, 1, 0, P, Fr);
+      fft2(Fr, Fi, P, false);
+      const re = new Float64Array(n2), im = new Float64Array(n2), cr = new Float64Array(n2), ci = new Float64Array(n2);
+      const sub = (a, b, c) => { const d = a - 2 * b + c; return Math.abs(d) < 1e-12 ? 0 : Math.max(-0.5, Math.min(0.5, (0.5 * (a - c)) / d)); };
+      function peak(buf, energy, s, theta, wantPsr) {
+        let best = -Infinity, bi = 0;
+        for (let i = 0; i < n2; i++) if (buf[i] > best) { best = buf[i]; bi = i; }
+        const bx = bi % P, by = (bi - bx) / P, at = (x, y) => buf[((y + P) % P) * P + ((x + P) % P)];
+        let dx = bx + sub(at(bx - 1, by), best, at(bx + 1, by)), dy = by + sub(at(bx, by - 1), best, at(bx, by + 1));
+        if (dx > P / 2) dx -= P; if (dy > P / 2) dy -= P;
+        let psr = 0;
+        if (wantPsr) {
+          let sum = 0, sq = 0, n = 0, guard = Math.max(4, P >> 4);
+          for (let y = 0; y < P; y++) {
+            const ddy = Math.min(Math.abs(y - by), P - Math.abs(y - by));
+            for (let x = 0; x < P; x++) {
+              const ddx = Math.min(Math.abs(x - bx), P - Math.abs(x - bx));
+              if (ddx <= guard && ddy <= guard) continue;
+              const v = buf[y * P + x]; sum += v; sq += v * v; n++;
+            }
+          }
+          const mean = sum / n, sd = Math.sqrt(Math.max(1e-18, sq / n - mean * mean));
+          psr = (best - mean) / sd;
+        }
+        return { ncc: best / n2 / Math.sqrt(energy * fixEnergy), dx, dy, psr, s, theta };
+      }
+      return (list, wantPsr) => {
+        const out = [];
+        for (let i = 0; i < list.length; i += 2) {
+          const a = list[i], b = list[i + 1];
+          const e1 = warp(movF, a[0], a[1], P, re), e2 = b ? warp(movF, b[0], b[1], P, im) : (im.fill(0), 0);
+          fft2(re, im, P, false);
+          for (let ky = 0; ky < P; ky++) {
+            const ny = ((P - ky) % P) * P;
+            for (let kx = 0; kx < P; kx++) {
+              const k = ky * P + kx, kn = ny + ((P - kx) % P), zr = re[k], zi = im[k], wr = re[kn], wi = im[kn];
+              const m1r = (zr + wr) / 2, m1i = (zi - wi) / 2, m2r = (zi + wi) / 2, m2i = (wr - zr) / 2;
+              cr[k] = (Fr[k] * m1r + Fi[k] * m1i) - (Fi[k] * m2r - Fr[k] * m2i);
+              ci[k] = (Fi[k] * m1r - Fr[k] * m1i) + (Fr[k] * m2r + Fi[k] * m2i);
+            }
+          }
+          fft2(cr, ci, P, true);
+          const bad = e => e < 1e-9 || fixEnergy < 1e-9;
+          out.push(bad(e1) ? { ncc: 0, dx: 0, dy: 0, psr: 0, s: a[0], theta: a[1] } : peak(cr, e1, a[0], a[1], wantPsr));
+          if (b) out.push(bad(e2) ? { ncc: 0, dx: 0, dy: 0, psr: 0, s: b[0], theta: b[1] } : peak(ci, e2, b[0], b[1], wantPsr));
+        }
+        return out;
+      };
+    }
+
+    const reduce = (img, target) => { let out = img; while (Math.max(out.w, out.h) > target * 1.5) out = halve(out); return out; };
+    const movB = reduce(moving, 128), fixB = reduce(fixed, 128);
+    const movA = reduce(movB, 64), fixA = reduce(fixB, 64);
+    const emA = edgeMap(movA), efA = edgeMap(fixA), emB = edgeMap(movB), efB = edgeMap(fixB);
+    const pow2 = n => { let p = 1; while (p < n) p <<= 1; return p; };
+    const PA = pow2(2 * Math.max(movA.w, movA.h, fixA.w, fixA.h));
+    const evalA = makeLevel(edgeToSurf(emA, 2.0, false), edgeToSurf(efA, 2.0, true), PA);
+    const coarse = [];
+    const perBatch = ROT_RANGE ? 1 : 6;
+    for (let si0 = -SCALE_RANGE; si0 <= SCALE_RANGE; si0 += perBatch) {
+      const jobs = [], meta = [];
+      for (let si = si0; si < si0 + perBatch && si <= SCALE_RANGE; si++) {
+        for (let ri = -ROT_RANGE; ri <= ROT_RANGE; ri++) { jobs.push([Math.pow(2, si / SCALE_OCTAVE_STEPS), ri * ROT_STEP]); meta.push([si, ri]); }
+      }
+      evalA(jobs, false).forEach((r, k) => { r.si = meta[k][0]; r.ri = meta[k][1]; coarse.push(r); });
+      if (report) report((0.6 * coarse.length) / ((2 * SCALE_RANGE + 1) * (2 * ROT_RANGE + 1)));
+    }
+    coarse.sort((a, b) => b.ncc - a.ncc);
+    const atEdge = Math.abs(coarse[0].si) === SCALE_RANGE || (ROT_RANGE > 0 && Math.abs(coarse[0].ri) === ROT_RANGE);
+    const candidates = [coarse[0]];
+    const second = coarse.find(c => Math.abs(c.si - coarse[0].si) > 1 || Math.abs(c.ri - coarse[0].ri) > 1);
+    if (second) candidates.push(second);
+
+    const PB = pow2(2 * Math.max(movB.w, movB.h, fixB.w, fixB.h));
+    const fixSurfB = edgeToSurf(efB, 1.6, true);
+    const evalB = makeLevel(edgeToSurf(emB, 1.6, false), fixSurfB, PB);
+    let sStep = 1 / (2 * SCALE_OCTAVE_STEPS), rStep = ROT_STEP / 2;
+    const around = (best, skip) => {
+      const jobs = [];
+      for (let i = -1; i <= 1; i++) for (let j = rStep ? -1 : 0; j <= (rStep ? 1 : 0); j++) {
+        if (skip && i === 0 && j === 0) continue;
+        const t = best.theta + j * rStep; if (Math.abs(t) > MAX_ROT + 1e-9) continue;
+        jobs.push([best.s * Math.pow(2, i * sStep), t]);
+      }
+      for (const r of evalB(jobs, false)) if (r.ncc > best.ncc) best = r;
+      return best;
+    };
+    let bestOverall = null;
+    for (const cand of candidates) {
+      const b = around({ ncc: -1, s: cand.s, theta: cand.theta }, false);
+      if (!bestOverall || b.ncc > bestOverall.ncc) bestOverall = b;
+    }
+    for (let pass = 1; pass < 5; pass++) { sStep /= 2; rStep /= 2; bestOverall = around(bestOverall, true); }
+    const fin = evalB([[bestOverall.s, bestOverall.theta]], true)[0];
+    // Symmetric Chamfer coverage at fine level
+    const cs = Math.cos(fin.theta), sn = Math.sin(fin.theta);
+    let mTot = 0, mHit = 0;
+    const movWarped = new Uint8Array(efB.w * efB.h);
+    for (let y = 0; y < emB.h; y++) for (let x = 0; x < emB.w; x++) {
+      if (!emB.bin[y * emB.w + x]) continue;
+      mTot++;
+      const mx = x - emB.w / 2, my = y - emB.h / 2;
+      const fx = Math.round(fin.s * (cs * mx - sn * my) + fin.dx + efB.w / 2);
+      const fy = Math.round(fin.s * (sn * mx + cs * my) + fin.dy + efB.h / 2);
+      if (fx >= 0 && fy >= 0 && fx < efB.w && fy < efB.h) {
+        movWarped[fy * efB.w + fx] = 1;
+        if (fixSurfB.dt[fy * efB.w + fx] <= 2.5) mHit++;
+      }
+    }
+    const movDT = chamferDT(movWarped, efB.w, efB.h);
+    let fTot = 0, fHit = 0;
+    for (let i = 0; i < efB.w * efB.h; i++) if (efB.bin[i]) { fTot++; if (movDT[i] <= 2.5) fHit++; }
+    const covM = mTot ? mHit / mTot : 0, covF = fTot ? fHit / fTot : 0;
+    const cov = (covM + covF) > 1e-6 ? (2 * covM * covF) / (covM + covF) : 0;
+    if (report) report(1);
+    return { s: (fin.s * fixB.k) / movB.k, theta: fin.theta, tx: fin.dx * fixB.k, ty: fin.dy * fixB.k, ncc: cov, psr: fin.psr, covM, covF, atEdge };
+  }
+
   // ---- worker plumbing (falls back to the main thread if workers are unavailable) ----
   let worker = null;
   let workerFailed = false;
@@ -426,10 +704,12 @@
     if (worker || workerFailed) return worker;
     try {
       const src = `${alignCore.toString()}
+        ${chamferCore.toString()}
         onmessage = (e) => {
           const { id, moving, fixed, opts } = e.data;
           try {
-            const result = alignCore(moving, fixed, (p) => postMessage({ id, progress: p }), opts);
+            const fn = opts && opts.mode === 'chamfer' ? chamferCore : alignCore;
+            const result = fn(moving, fixed, (p) => postMessage({ id, progress: p }), opts);
             postMessage({ id, result });
           } catch (err) {
             postMessage({ id, error: String(err) });
@@ -464,7 +744,8 @@
     return new Promise((resolve, reject) => {
       setTimeout(() => {
         try {
-          resolve(alignCore(moving, fixed, onProgress, opts));
+          const fn = opts && opts.mode === 'chamfer' ? chamferCore : alignCore;
+          resolve(fn(moving, fixed, onProgress, opts));
         } catch (err) {
           reject(err);
         }
@@ -501,5 +782,27 @@
     });
   }
 
-  DC.Aligner = { rasterize, estimate, estimateStructure: estimate, alignCore, NCC_MIN, PSR_MIN };
+  function estimateChamfer(moving, fixed, onProgress, options = {}) {
+    const opts = { maxRotation: Math.max(0, Number(options && options.maxRotation) || 0), mode: 'chamfer' };
+    const w = getWorker();
+    const run = w
+      ? new Promise((resolve, reject) => {
+          const id = ++seq;
+          pending.set(id, {
+            resolve,
+            reject,
+            onProgress,
+            retry: () => runInline(moving, fixed, onProgress, opts).then(resolve, reject),
+          });
+          w.postMessage({ id, moving, fixed, opts });
+        })
+      : runInline(moving, fixed, onProgress, opts);
+    return run.then((r) => {
+      const valid = [r.s, r.theta, r.tx, r.ty, r.ncc, r.psr].every(Number.isFinite) && r.s > 0.2 && r.s < 5 && !r.atEdge;
+      const approximate = valid && r.ncc >= 0.42 && r.psr >= 10;
+      return { ...r, confident: false, approximate, method: 'chamfer' };
+    });
+  }
+
+  DC.Aligner = { rasterize, estimate, estimateChamfer, estimateStructure: estimate, alignCore, chamferCore, NCC_MIN, PSR_MIN };
 })();

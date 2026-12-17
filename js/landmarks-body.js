@@ -33,7 +33,8 @@
   const TIMEOUT = 60000;
   const FILES = {
     'pose:full': 'models/pose/pose_landmarker_full.task', 'pose:lite': 'models/pose/pose_landmarker_lite.task',
-    hand: 'models/hand/hand_landmarker.task', segment: 'models/segment/selfie_segmenter.tflite',
+    'pose:full:assist': 'models/pose/pose_landmarker_full.task', 'pose:lite:assist': 'models/pose/pose_landmarker_lite.task',
+    hand: 'models/hand/hand_landmarker.task', 'hand:assist': 'models/hand/hand_landmarker.task', segment: 'models/segment/selfie_segmenter.tflite',
   };
   const state = { pose: 'idle', hand: 'idle', segment: 'idle' };
   const listeners = new Set(), tasks = {}, loaders = {};
@@ -80,6 +81,125 @@
   const padBox = (b, f, W, H) => { const cx = b.x + b.w / 2, cy = b.y + b.h / 2, w = b.w * f, h = b.h * f, x0 = Math.max(0, cx - w / 2), y0 = Math.max(0, cy - h / 2), x1 = Math.min(W, cx + w / 2), y1 = Math.min(H, cy + h / 2); return { x: x0, y: y0, w: Math.max(8, x1 - x0), h: Math.max(8, y1 - y0) }; };
   const boxOf = pts => { let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (const p of pts) { if (p.x < x0) x0 = p.x; if (p.y < y0) y0 = p.y; if (p.x > x1) x1 = p.x; if (p.y > y1) y1 = p.y; } return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }; };
 
+  function dilateBin(m, w, h, r) {
+    const t = new Uint8Array(w * h), o = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      let c = 0, row = y * w;
+      for (let x = -r; x <= r; x++) if (x >= 0 && x < w && m[row + x]) c++;
+      for (let x = 0; x < w; x++) {
+        t[row + x] = c > 0 ? 1 : 0;
+        if (x + r + 1 < w && m[row + x + r + 1]) c++;
+        if (x - r >= 0 && m[row + x - r]) c--;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let c = 0;
+      for (let y = -r; y <= r; y++) if (y >= 0 && y < h && t[y * w + x]) c++;
+      for (let y = 0; y < h; y++) {
+        o[y * w + x] = c > 0 ? 1 : 0;
+        if (y + r + 1 < h && t[(y + r + 1) * w + x]) c++;
+        if (y - r >= 0 && t[(y - r) * w + x]) c--;
+      }
+    }
+    return o;
+  }
+  function floodExterior(barrier, w, h) {
+    const bg = new Uint8Array(w * h), q = new Int32Array(w * h); let qh = 0, qt = 0;
+    const push = p => { if (!barrier[p] && !bg[p]) { bg[p] = 1; q[qt++] = p; } };
+    for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+    while (qh < qt) {
+      const p = q[qh++], x = p % w, y = (p / w) | 0;
+      if (x > 0) push(p - 1); if (x < w - 1) push(p + 1);
+      if (y > 0) push(p - w); if (y < h - 1) push(p + w);
+    }
+    return bg;
+  }
+  /** Sketch-to-silhouette 3D-shaded fill preprocessor for line drawings when raw MediaPipe finds nothing. */
+  function sketchFillCanvas(src, kind) {
+    const v = view(src, 512), w = v.canvas.width, h = v.canvas.height, n = w * h;
+    const ctx = v.canvas.getContext('2d', { willReadFrequently: true }), id = ctx.getImageData(0, 0, w, h), d = id.data;
+    const lum = new Float32Array(n), hist = new Int32Array(256);
+    for (let i = 0; i < n; i++) {
+      const l = 0.299 * d[4 * i] + 0.587 * d[4 * i + 1] + 0.114 * d[4 * i + 2];
+      lum[i] = l;
+      hist[Math.min(255, Math.max(0, l | 0))]++;
+    }
+    let acc = 0, paper = 240, p05 = 0;
+    for (let b = 0; b < 256; b++) { acc += hist[b]; if (!p05 && acc >= n * 0.05) p05 = b; if (acc >= n * 0.85) { paper = b; break; } }
+    const thr = paper - Math.max(10, (paper - p05) * 0.16);
+    const ink = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (lum[i] < thr) ink[i] = 1;
+    let closed = dilateBin(ink, w, h, 2);
+    const band = Math.max(4, Math.round(Math.min(w, h) * 0.04));
+    for (const yRange of [[0, band], [h - band, h]]) {
+      let lx = w, rx = -1;
+      for (let y = yRange[0]; y < yRange[1]; y++) for (let x = 0; x < w; x++) if (closed[y * w + x]) { if (x < lx) lx = x; if (x > rx) rx = x; }
+      if (rx - lx > 6 && rx - lx < w * 0.78) {
+        const yEdge = yRange[0] === 0 ? 0 : h - 1;
+        for (let x = lx; x <= rx; x++) closed[yEdge * w + x] = 1;
+      }
+    }
+    for (const xRange of [[0, band], [w - band, w]]) {
+      let ty = h, by = -1;
+      for (let y = 0; y < h; y++) for (let x = xRange[0]; x < xRange[1]; x++) if (closed[y * w + x]) { if (y < ty) ty = y; if (y > by) by = y; }
+      if (by - ty > 6 && by - ty < h * 0.78) {
+        const xEdge = xRange[0] === 0 ? 0 : w - 1;
+        for (let y = ty; y <= by; y++) closed[y * w + xEdge] = 1;
+      }
+    }
+    let bg = floodExterior(closed, w, h), insideCnt = 0;
+    for (let i = 0; i < n; i++) if (!bg[i]) insideCnt++;
+    let area = insideCnt / n;
+    if (area < 0.03 || area > 0.85) {
+      closed = dilateBin(closed, w, h, 3);
+      bg = floodExterior(closed, w, h);
+      insideCnt = 0; for (let i = 0; i < n; i++) if (!bg[i]) insideCnt++;
+      area = insideCnt / n;
+    }
+    const useInkSil = area < 0.03 || area > 0.85;
+    // 2-pass Chamfer distance from silhouette boundary for 3D cylindrical limb/finger shading
+    const dt = new Float32Array(n);
+    for (let i = 0; i < n; i++) dt[i] = (useInkSil ? closed[i] : !bg[i]) ? 1e4 : 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x; if (dt[i]) dt[i] = Math.min(dt[i], dt[i - 1] + 1, dt[i - w] + 1, dt[i - w - 1] + 1.4, dt[i - w + 1] + 1.4); }
+    for (let y = h - 2; y >= 1; y--) for (let x = w - 2; x >= 1; x--) { const i = y * w + x; if (dt[i]) dt[i] = Math.min(dt[i], dt[i + 1] + 1, dt[i + w] + 1, dt[i + w + 1] + 1.4, dt[i + w - 1] + 1.4); }
+    const fg = kind === 'hand' ? [232, 182, 152] : [195, 165, 145];
+    const bgCol = kind === 'hand' ? [88, 96, 108] : [242, 242, 240];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x, p4 = i * 4;
+        const fill = useInkSil ? closed[i] : !bg[i];
+        if (fill) {
+          const cyl = 0.65 + 0.35 * Math.sqrt(Math.min(1, dt[i] / 14));
+          const stroke = ink[i] ? 0.78 : 1;
+          d[p4] = Math.min(255, fg[0] * cyl * stroke);
+          d[p4 + 1] = Math.min(255, fg[1] * cyl * stroke);
+          d[p4 + 2] = Math.min(255, fg[2] * cyl * stroke);
+          d[p4 + 3] = 255;
+        } else {
+          d[p4] = bgCol[0]; d[p4 + 1] = bgCol[1]; d[p4 + 2] = bgCol[2]; d[p4 + 3] = 255;
+        }
+      }
+    }
+    ctx.putImageData(id, 0, 0);
+    const out = document.createElement('canvas'); out.width = w; out.height = h;
+    const ox = out.getContext('2d'); ox.filter = 'blur(0.8px)'; ox.drawImage(v.canvas, 0, 0);
+    return { canvas: out, kx: v.kx, ky: v.ky };
+  }
+  function sketchBoostCanvas(src) {
+    const v = view(src, 512), w = v.canvas.width, h = v.canvas.height, n = w * h;
+    const ctx = v.canvas.getContext('2d', { willReadFrequently: true }), id = ctx.getImageData(0, 0, w, h), d = id.data;
+    for (let i = 0; i < n; i++) {
+      const p4 = i * 4, l = (0.299 * d[p4] + 0.587 * d[p4 + 1] + 0.114 * d[p4 + 2]) / 255;
+      const g = Math.pow(l, 2.2) * 255;
+      d[p4] = g; d[p4 + 1] = g * 0.96; d[p4 + 2] = g * 0.92; d[p4 + 3] = 255;
+    }
+    ctx.putImageData(id, 0, 0);
+    const out = document.createElement('canvas'); out.width = w; out.height = h;
+    const ox = out.getContext('2d'); ox.filter = 'blur(1px)'; ox.drawImage(v.canvas, 0, 0);
+    return { canvas: out, kx: v.kx, ky: v.ky };
+  }
+
   // ---- pose
   function poseModelOrder(model) {
     if (model === 'full' || model === 'lite') return [model];
@@ -112,6 +232,22 @@
       if (o.cropFirst && cropBox) { poses = run(cropBox); retried = true; }
       if (!poses.length) poses = run(null);
       if (!poses.length && cropBox && !o.cropFirst) { poses = run(cropBox); retried = true; }
+      if (!poses.length && o.sketchAssist) {
+        const lmAssist = await create('pose', 'pose:' + model + ':assist', Object.assign({}, o, { minConfidence: 0.15 })).catch(() => landmarker);
+        const runSk = (sk) => {
+          const r = lmAssist.detect(sk.canvas), out = [];
+          (r.landmarks || []).forEach((lm, i) => {
+            const wl = (r.worldLandmarks && r.worldLandmarks[i]) || [];
+            const points = lm.map(p => ({ x: p.x * sk.canvas.width * sk.kx, y: p.y * sk.canvas.height * sk.ky, z: p.z, visibility: p.visibility === undefined ? 1 : p.visibility }));
+            const vis = points.filter(p => p.visibility >= 0.5);
+            out.push({ points, world: wl.map(p => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })), box: boxOf(vis.length ? vis : points), score: points.reduce((s, p) => s + p.visibility, 0) / points.length, sketchAssisted: true });
+          });
+          return out.sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h);
+        };
+        poses = runSk(sketchFillCanvas(input, 'pose'));
+        if (!poses.length) poses = runSk(sketchBoostCanvas(input));
+        if (poses.length) retried = true;
+      }
     } catch (e) { error = String(e && e.message || e); }
     return { poses, model, ms: performance.now() - t0, retried, error };
   }
@@ -130,6 +266,19 @@
         const hd = r.handedness && r.handedness[i] && r.handedness[i][0];
         out.push({ points, world: ((r.worldLandmarks && r.worldLandmarks[i]) || []).map(p => ({ x: p.x, y: p.y, z: p.z })), label: hd ? hd.categoryName : null, score: hd ? hd.score : null, box: boxOf(points) });
       });
+      if (!out.length && o.sketchAssist && !o.crop) {
+        const lmAssist = await create('hand', 'hand:assist', Object.assign({}, o, { minConfidence: 0.15 })).catch(() => lm);
+        const runSk = (sk) => {
+          const rs = lmAssist.detect(sk.canvas);
+          (rs.landmarks || []).forEach((l, i) => {
+            const points = l.map(p => ({ x: p.x * sk.canvas.width * sk.kx, y: p.y * sk.canvas.height * sk.ky, z: p.z }));
+            const hd = rs.handedness && rs.handedness[i] && rs.handedness[i][0];
+            out.push({ points, world: ((rs.worldLandmarks && rs.worldLandmarks[i]) || []).map(p => ({ x: p.x, y: p.y, z: p.z })), label: hd ? hd.categoryName : null, score: hd ? hd.score : null, box: boxOf(points), sketchAssisted: true });
+          });
+        };
+        runSk(sketchFillCanvas(input, 'hand'));
+        if (!out.length) runSk(sketchBoostCanvas(input));
+      }
       return { hands: out.sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h), ms: performance.now() - t0 };
     } catch (e) { return { hands: [], ms: performance.now() - t0, error: String(e && e.message || e) }; }
   }

@@ -21,10 +21,10 @@
   const root = typeof window !== 'undefined' ? window : globalThis;
   const DC = root.DrawingCompare = root.DrawingCompare || {};
 
-  const TOLERANCE = { outline: 8 };           // % of subject height, Usual: smallest value with <= 5% of natural CUFS pairs (calibration half) showing any band; the spec's 3% flags 53% of natural pairs
+  const TOLERANCE = { outline: 5.5 };           // % of subject height, Usual: smallest value with <= 5% of natural CUFS pairs (calibration half) showing any band
   const TOLERANCE_TUNED = {};
   const TOLERANCE_PRESETS = { strict: 0.72, usual: 1, relaxed: 2 };
-  const SEARCH = 0.12, STEP = 0.0025, MIN_REGION = 0.02, MAX_REGIONS = 6, FRAME = 0.015;
+  const SEARCH = 0.12, STEP = 0.0025, MIN_REGION = 0.04, MAX_REGIONS = 6, FRAME = 0.015;
 
   // ------------------------------------------------------------------------------------------ image helpers
   function grayFromImage(src, maxSide) {
@@ -76,7 +76,15 @@
     for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x, gx = g[i + 1] - g[i - 1], gy = g[i + w] - g[i - w]; jxx[i] = gx * gx; jyy[i] = gy * gy; jxy[i] = gx * gy; }
     const sxx = blur(jxx, w, h, 2.5), syy = blur(jyy, w, h, 2.5), sxy = blur(jxy, w, h, 2.5), ori = new Float32Array(n);
     for (let i = 0; i < n; i++) ori[i] = 0.5 * Math.atan2(2 * sxy[i], sxx[i] - syy[i]) + Math.PI / 2; // along the line
-    return { w, h, strength: blur(strength, w, h, 0.7), ori, kx: gray.kx || 1, ky: gray.ky || 1 };
+    // exterior-paper visibility from filtered strong strokes (>0.25) only, so stray dust doesn't trap paper
+    const barrier = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (strength[i] > 0.25) barrier[i] = 1;
+    const sealed = morph(barrier, w, h, 2, true);
+    const inside = fillHoles(sealed, w, h);
+    const extPaper = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (!inside[i]) extPaper[i] = 1;
+    const exteriorBand = morph(extPaper, w, h, 5, true);
+    return { w, h, strength: blur(strength, w, h, 0.7), ori, exteriorBand, kx: gray.kx || 1, ky: gray.ky || 1 };
   }
 
   // ------------------------------------------------------------------------------------------ mask operations
@@ -221,21 +229,37 @@
     const fw = o.imageSize ? o.imageSize.w : C.w, fh = o.imageSize ? o.imageSize.h : C.h, fm = FRAME * Math.max(fw, fh);
     const sample = new Float32Array(N * S), pos = [];
     const frame = new Uint8Array(N);
+    const dm = o.drawingMask && o.drawingMask.data ? o.drawingMask : null;
+    const extBand = Math.max(2, Math.round(0.02 * C.height / step));
     for (let i = 0; i < N; i++) {
       const p = C.pts[i], nrm = C.normals[i], tn = { x: -nrm.y, y: nrm.x };
       frame[i] = p.x < fm || p.y < fm || p.x > fw - fm || p.y > fh - fm ? 1 : 0;
       const tg = dirToDraw(tn.x * kxr, tn.y * kyr), tAng = Math.atan2(tg.y, tg.x);
+      let sBound = -1;
+      if (dm) {
+        let sawOut = false;
+        for (let s = S - 1; s >= 0; s--) {
+          const dd = (s - K) * step, qx = (p.x + nrm.x * dd) * kxr, qy = (p.y + nrm.y * dd) * kyr, q = toDraw(qx, qy);
+          const ix = Math.round(q.x * L.kx / dm.kx), iy = Math.round(q.y * L.ky / dm.ky);
+          const inside = ix >= 0 && iy >= 0 && ix < dm.w && iy < dm.h ? dm.data[iy * dm.w + ix] === 1 : false;
+          if (!inside) sawOut = true;
+          else if (sawOut) { sBound = s; break; }
+        }
+      }
       for (let s = 0; s < S; s++) {
         const dd = (s - K) * step, qx = (p.x + nrm.x * dd) * kxr, qy = (p.y + nrm.y * dd) * kyr, q = toDraw(qx, qy);
         const st = bilinear(L.strength, L.w, L.h, q.x, q.y);
-        if (st <= 0.02) { sample[i * S + s] = 0; continue; }
-        const ix = Math.round(q.x), iy = Math.round(q.y), a = ix >= 0 && iy >= 0 && ix < L.w && iy < L.h ? L.ori[iy * L.w + ix] : 0;
+        const ix = Math.round(q.x), iy = Math.round(q.y), inB = ix >= 0 && iy >= 0 && ix < L.w && iy < L.h;
+        const a = inB ? L.ori[iy * L.w + ix] : 0;
         let dl = Math.abs(a - tAng) % Math.PI; if (dl > Math.PI / 2) dl = Math.PI - dl;
-        sample[i * S + s] = st * (dl <= 0.61 ? 1 : 0.25) * (1 - 0.35 * Math.abs(s - K) / K);
+        const base = st > 0.02 ? st * (dl <= 0.61 ? 1 : 0.25) : 0;
+        const extW = !L.exteriorBand || (inB && L.exteriorBand[iy * L.w + ix] === 1) ? 1.0 : 0.55;
+        const intW = sBound >= 0 && s < sBound - extBand ? 0.35 : 1;
+        sample[i * S + s] = base * extW * intW * (1 - 0.15 * Math.abs(s - K) / K);
       }
     }
     // Circular Viterbi: run over N + 2*OV samples (wrapped modulo N) and read out the steady-state middle N samples.
-    const NS = S + 1, MU = 0.2 * step / C.height * 100, TAU = 0.15, ENTER = 0.2, OV = Math.min(20, Math.floor(N / 4)), M = N + 2 * OV;
+    const NS = S + 1, MU = 0.14 * step / C.height * 100, TAU = 0.15, ENTER = 0.2, OV = Math.min(20, Math.floor(N / 4)), M = N + 2 * OV;
     const cost = new Float32Array(M * NS), back = new Int16Array(M * NS);
     for (let m = 0; m < M; m++) {
       const i = (m - OV + N) % N;
@@ -263,7 +287,7 @@
     const foundAbs = samples.filter(s => s.found).map(s => Math.abs(s.d));
     const medAbs = median(foundAbs) || 0;
     const styleMode = o.style || 'auto';
-    const effTol = styleMode === 'realistic' ? tol : styleMode === 'stylised' ? Math.max(tol * 1.35, 4.2 * medAbs) : Math.max(tol, 3.8 * medAbs);
+    const effTol = styleMode === 'realistic' ? tol : styleMode === 'stylised' ? Math.max(tol * 1.45, 4.4 * medAbs) : Math.max(tol, 4.3 * medAbs);
     // regions: runs of |d| > effTol with one sign, gaps of up to 1% of the perimeter bridged, at least 2% of the perimeter long
     const gapMax = Math.max(1, Math.round(0.01 * N)), minLen = Math.max(3, Math.round(MIN_REGION * N)), over = i => samples[i].found && Math.abs(samples[i].d) > effTol;
     let start0 = 0; for (let i = 0; i < N; i++) if (!over(i)) { start0 = i; break; } // rotate so a run does not wrap
@@ -284,7 +308,7 @@
       const nrm = C.normals[pk], name = nameRegion(samples[pk].ref, nrm, ctx);
       return { from: idx[0], to: idx[idx.length - 1], sign: r.sign, peak: { d: peakVal, i: pk, ref: samples[pk].ref, match: samples[pk].match }, mean: r.sign * meanAbs, extent: idx.length / N, area: ab.reduce((s, v) => s + v, 0) / N, name,
         band: { reference: idx.map(i => samples[i].ref), drawing: idx.map(i => samples[i].match || samples[i].ref) } };
-    }).filter(r => Math.abs(r.mean) >= 0.65 * effTol).sort((a, b) => Math.abs(b.peak.d) * b.extent - Math.abs(a.peak.d) * a.extent);
+    }).filter(r => Math.abs(r.mean) >= 0.78 * effTol).sort((a, b) => Math.abs(b.peak.d) * b.extent - Math.abs(a.peak.d) * a.extent);
     // items
     const items = regs.slice(0, MAX_REGIONS).map((r, n) => {
       const nm = r.name, v = r.peak.d, a = Math.abs(v), disp = (() => { let rr = Math.round(a); if (a > effTol && rr <= effTol) rr = Math.floor(effTol) + 1; return rr; })(), out = v > 0;
@@ -305,14 +329,55 @@
       opts: { reference: { mask } | { gray } (a mask from the selfie segmenter, or a gray reference drawn with lines: line route), drawing: { gray } | { lines },
               alignment, bodyPoints, seed: { reference?: {x,y}, drawing?: {x,y} } (taps in each image's source px, for cluttered images), tolerance, tolerances, search }
       The reference outline comes from the mask when given, else from the line route of the reference gray (with its seed). */
+  const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+  /** Build a clean reference contour from MediaPipe 468 face-oval landmarks (excludes hair/collar/shoulders). */
+  function contourFromFace(facePoints, w, h, kx, ky) {
+    if (!facePoints || facePoints.length < 468) return null;
+    const raw = FACE_OVAL.map(i => ({ x: facePoints[i].x / (kx || 1), y: facePoints[i].y / (ky || 1) }));
+    const n0 = raw.length, cum = [0];
+    for (let i = 1; i <= n0; i++) cum.push(cum[i - 1] + Math.hypot(raw[i % n0].x - raw[i - 1].x, raw[i % n0].y - raw[i - 1].y));
+    const L = cum[n0]; if (!(L > 24)) return null;
+    let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+    for (const p of raw) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y; }
+    const H = Math.max(8, maxY - minY), step = Math.max(0.7, 0.005 * H), N = Math.max(24, Math.round(L / step)), pts = [];
+    let j = 0;
+    for (let i = 0; i < N; i++) {
+      const t = (i / N) * L; while (j + 1 < n0 && cum[j + 1] < t) j++;
+      const f = (t - cum[j]) / Math.max(1e-9, cum[j + 1] - cum[j]), a = raw[j], b = raw[(j + 1) % n0];
+      pts.push({ x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f });
+    }
+    let area2 = 0; for (let i = 0; i < N; i++) { const a = pts[i], b = pts[(i + 1) % N]; area2 += a.x * b.y - b.x * a.y; }
+    const sgn = area2 >= 0 ? 1 : -1;
+    const normals = pts.map((_, i) => {
+      const a = pts[(i - 2 + N) % N], b = pts[(i + 2) % N], tx = b.x - a.x, ty = b.y - a.y, l = Math.hypot(tx, ty) || 1;
+      return { x: sgn * ty / l, y: -sgn * tx / l };
+    });
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    if ((pts[0].x - cx) * normals[0].x + (pts[0].y - cy) * normals[0].y < 0) for (const nv of normals) { nv.x = -nv.x; nv.y = -nv.y; }
+    return { pts, normals, perimeter: L, height: H, box: { x: minX, y: minY, w: maxX - minX, h: H }, area: Math.abs(area2) / 2, N, w: w || Math.ceil(maxX + 8), h: h || Math.ceil(maxY + 8), kx: kx || 1, ky: ky || 1, faceOnly: true };
+  }
+
   function analyse(o) {
-    let mask = o.reference && o.reference.mask, route = null;
-    if (!mask && o.reference && o.reference.gray) { route = lineRoute(o.reference.gray, { seed: o.seed && o.seed.reference }); if (!route.ok) return { ok: false, reason: route.reason || 'no reference outline', needsSeed: !(o.seed && o.seed.reference) }; mask = route.mask; }
-    if (!mask) return { ok: false, reason: 'no reference mask or image' };
-    const C = contour(mask); if (!C) return { ok: false, reason: 'no reference contour' };
+    let mask = o.reference && o.reference.mask, route = null, C = null;
+    if (o.outlineScope === 'face' && o.facePoints && o.facePoints.length >= 468 && mask) {
+      C = contourFromFace(o.facePoints, mask.w, mask.h, mask.kx, mask.ky);
+    }
+    if (!C) {
+      if (!mask && o.reference && o.reference.gray) { route = lineRoute(o.reference.gray, { seed: o.seed && o.seed.reference }); if (!route.ok) return { ok: false, reason: route.reason || 'no reference outline', needsSeed: !(o.seed && o.seed.reference) }; mask = route.mask; }
+      if (!mask) return { ok: false, reason: 'no reference mask or image' };
+      C = contour(mask); if (!C) return { ok: false, reason: 'no reference contour' };
+    }
     const lines = o.drawing && (o.drawing.lines || (o.drawing.gray && lineMap(o.drawing.gray)));
     if (!lines) return { ok: false, reason: 'no drawing image' };
-    const rep = compare(C, lines, o.alignment, { tolerance: o.tolerance, tolerances: o.tolerances, style: o.style, bodyPoints: o.bodyPoints, search: o.search, imageSize: { w: mask.w, h: mask.h } });
+    let drawingMask = o.drawing && o.drawing.mask;
+    if (!drawingMask && o.drawing && o.drawing.gray && !C.faceOnly) {
+      const dr = lineRoute(o.drawing.gray, { seed: o.seed && o.seed.drawing });
+      if (dr.ok && dr.box) {
+        const dh = dr.box.h * (o.drawing.gray.ky || 1) * (o.alignment ? o.alignment.scale : 1), rh = C.height * C.ky;
+        if (dh >= 0.65 * rh && dh <= 1.45 * rh) drawingMask = dr.mask;
+      }
+    }
+    const rep = compare(C, lines, o.alignment, { tolerance: o.tolerance, tolerances: o.tolerances, style: o.style, bodyPoints: o.bodyPoints, search: o.search, imageSize: { w: C.w, h: C.h }, drawingMask });
     return Object.assign(rep, { contour: C, mask, route });
   }
 

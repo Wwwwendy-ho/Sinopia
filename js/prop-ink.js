@@ -111,5 +111,62 @@
     return out;
   }
 
-  DC.Ink = { prepare, regions, normalise, shouldNormalise, flip, boxStats, FAINT_RANGE, NOISE_REL_MAX, EMPTY };
+  /** Snap MediaPipe's low-gain chin (152) and jaw (136/365, 132/361) landmarks to the drawing's actual outer ink stroke
+      along the local outward normal when a clean contour exists bordering brighter paper. */
+  function snapJawChin(prep, points) {
+    if (!prep || !points || points.length < 468) return null;
+    const { g, w, h, kx, ky, paper, range, noiseRel } = prep;
+    const P = (i) => ({ x: points[i].x / kx, y: points[i].y / ky });
+    const eR = P(MPI.eyeR), eL = P(MPI.eyeL), mid = { x: (eR.x + eL.x) / 2, y: (eR.y + eL.y) / 2 };
+    const chin0 = P(MPI.chin), ec = Math.hypot(chin0.x - mid.x, chin0.y - mid.y);
+    if (!(ec > 12)) return null;
+    const u = { x: (chin0.x - mid.x) / ec, y: (chin0.y - mid.y) / ec }; // down along midline
+    const perp = { x: -u.y, y: u.x };
+    const samp = (x, y) => {
+      const ix = Math.round(x), iy = Math.round(y);
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) return paper;
+      return g[iy * w + ix];
+    };
+    const minDarkChin = Math.max(0.20, 3.3 * noiseRel), minDarkJaw = Math.max(0.16, 3.0 * noiseRel);
+    const snap1 = (p0, dir, tang, minT, maxT, halfW, minDk, minOutB) => {
+      const nT = Math.max(4, Math.round((maxT - minT) / 0.8));
+      const dt = (maxT - minT) / nT, sig = Math.max(2, 0.045 * ec);
+      let bestT = null, bestSc = 0;
+      for (let i = 0; i <= nT; i++) {
+        const t = minT + i * dt, cx = p0.x + dir.x * t, cy = p0.y + dir.y * t;
+        let dk = 0, outB = 0, cnt = 0;
+        for (let s = -halfW; s <= halfW; s += Math.max(1, halfW * 0.5)) {
+          const sx = cx + tang.x * s, sy = cy + tang.y * s;
+          if (sx < 1 || sy < 1 || sx >= w - 1 || sy >= h - 1) continue;
+          const v = samp(sx, sy), vo = 0.5 * (samp(sx + dir.x * 2.5, sy + dir.y * 2.5) + samp(sx + dir.x * 4.5, sy + dir.y * 4.5));
+          dk += Math.max(0, paper - v) / range;
+          outB += Math.max(0, vo - v) / range;
+          cnt++;
+        }
+        if (!cnt) continue;
+        dk /= cnt; outB /= cnt;
+        const sc = (dk + 0.65 * outB) * Math.exp(-(t * t) / (2 * sig * sig));
+        if (dk >= minDk && outB >= minOutB && sc > bestSc) {
+          bestSc = sc; bestT = t;
+        }
+      }
+      if (bestT === null) return null;
+      return { x: (p0.x + dir.x * bestT) * kx, y: (p0.y + dir.y * bestT) * ky };
+    };
+    const lipL = P(MPI.lipL), lipDist = (chin0.x - lipL.x) * u.x + (chin0.y - lipL.y) * u.y;
+    const minChin = Math.max(-0.09 * ec, -Math.max(4, lipDist - 0.08 * ec));
+    const chinS = snap1(chin0, u, perp, minChin, 0.11 * ec, 0.055 * ec, minDarkChin, 0.12);
+    const outDir = (p) => { const dx = p.x - mid.x, dy = p.y - mid.y, dot = dx * perp.x + dy * perp.y; return dot >= 0 ? perp : { x: -perp.x, y: -perp.y }; };
+    const jLR0 = P(136), jLL0 = P(365), jHR0 = P(132), jHL0 = P(361);
+    const jLR = snap1(jLR0, outDir(jLR0), u, -0.08 * ec, 0.095 * ec, 0.04 * ec, minDarkJaw, 0.08);
+    const jLL = snap1(jLL0, outDir(jLL0), u, -0.08 * ec, 0.095 * ec, 0.04 * ec, minDarkJaw, 0.08);
+    const jHR = snap1(jHR0, outDir(jHR0), u, -0.08 * ec, 0.095 * ec, 0.04 * ec, minDarkJaw, 0.08);
+    const jHL = snap1(jHL0, outDir(jHL0), u, -0.08 * ec, 0.095 * ec, 0.04 * ec, minDarkJaw, 0.08);
+    return {
+      points: { chin: chinS, jawLowR: jLR, jawLowL: jLL, jawHighR: jHR, jawHighL: jHL },
+      snapped: { chin: !!chinS, jawLow: !!(jLR && jLL), jawHigh: !!(jHR && jHL) },
+    };
+  }
+
+  DC.Ink = { prepare, regions, snapJawChin, normalise, shouldNormalise, flip, boxStats, FAINT_RANGE, NOISE_REL_MAX, EMPTY };
 })();

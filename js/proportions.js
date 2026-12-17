@@ -104,7 +104,7 @@
   // to biasSpan), and the gain moves from the realistic to the stylised table. DECIDE_GAIN is the pooled gain the thresholds were tuned with
   // (flag decisions); the displayed value uses the style-interpolated GAIN so the percentages stay honest. Calibrated on the calibration
   // halves only (id hash), see review/proportions-engine.md.
-  const ADAPT = { r0: 1.4, M: 1.5, biasFrom: 2, biasSpan: 1, realistic: 1.0, stylised: 3.0 };
+  const ADAPT = { r0: 1.4, M: 2.0, biasFrom: 2, biasSpan: 1, realistic: 1.0, stylised: 3.0 };
   const BIAS_SLOPE = { mediapipe: { eye_spacing: 1.85, nose_width: 1.27, mouth_height: 0.44 } };
   const GAIN_STYLISED = { mediapipe: { eye_spacing: 0.53, eye_height_R: 0.72, eye_height_L: 0.70, eye_tilt: 0.78, nose_length: 0.55, mouth_height: 0.51, mouth_width: 0.55, chin_length: 0.5, jaw_width: 0.31, jaw_width_high: 0.31 } };
   const DECIDE_GAIN = { mediapipe: { eye_spacing: 0.60, eye_height_R: 0.72, eye_height_L: 0.70, eye_tilt: 0.78, nose_length: 0.61, mouth_height: 0.59, mouth_width: 0.67, chin_length: 0.5, jaw_width: 0.31, jaw_width_high: 0.31 } };
@@ -466,17 +466,24 @@
     pose.large = Math.max(Math.abs(pose.drawingYaw), Math.abs(pose.referenceYaw)) > POSE.large;
     pose.which = pose.large ? (Math.abs(pose.drawingYaw) > POSE.large && Math.abs(pose.referenceYaw) > POSE.large ? 'both' : Math.abs(pose.drawingYaw) > POSE.large ? 'drawing' : 'reference') : null;
     const cosYaw = y => Math.sqrt(1 - Math.min(0.85, (y / POSE.perSin) ** 2)), yawComp = o.yawComp === undefined ? POSE.compensate : !!o.yawComp;
-    const widthScale = cosYaw(pose.referenceYaw) / cosYaw(pose.drawingYaw); // a width on a head turned by theta is cos(theta) of its frontal width
+    const widthScale = Math.max(0.78, Math.min(1.28, cosYaw(pose.referenceYaw) / cosYaw(pose.drawingYaw))); // a width on a head turned by theta is cos(theta) of its frontal width
     pose.compensated = yawComp && Math.abs(widthScale - 1) > 1e-4;
+    const maxYaw = Math.max(Math.abs(pose.drawingYaw), Math.abs(pose.referenceYaw));
+    const yawWidthMul = maxYaw > 0.12 ? 1 + 0.9 * Math.min(0.25, maxYaw - 0.12) : 1;
     const warnings = []; if (pose.differs) warnings.push({ key: 'heads_turned_differently', drawing: pose.drawingYaw, reference: pose.referenceYaw });
     if (pose.large) warnings.push({ key: 'head_turned_far', which: pose.which, drawing: pose.drawingYaw, reference: pose.referenceYaw });
     if (al.size.note) warnings.push({ key: 'size_fallback', note: al.size.note });
 
+    const sn = DF.snapped || {}, snPts = DF.snappedPoints || {};
+    const useSnapped = key => (key === 'chin_length' && sn.chin) || (key === 'jaw_width' && sn.jawLow) || (key === 'jaw_width_high' && sn.jawHigh);
+    const Dpt = (n, useS) => (useS && ok(snPts[n])) ? snPts[n] : Dp[n];
+    const N2s = (n, useS) => { const q = toN(fd, Dpt(n, useS)); return { x: (q.x - t.x) / k, y: (q.y - t.y) / k }; };
     const toRefPx = p => apply(al, p);
     for (const it0 of (o.items || ITEMS)) {
       let it = it0; // an item may name a fallback definition (alt) for faces that lack a point (hand-placed points have no eye corners)
       if (!it.terms.every(([n]) => Dp[n] && Rp[n])) { if (it.alt && it.alt.every(([n]) => Dp[n] && Rp[n])) it = Object.assign({}, it, { terms: it.alt, arrowK: 1 }); else continue; }
-      let raw = 0, wD = 0, wR = 0; for (const [n, ax, w] of it.terms) { const a = N2(n)[ax], b = NR(n)[ax]; raw += w * (a - b); wD += w * a; wR += w * b; }
+      const useS = useSnapped(it.key);
+      let raw = 0, wD = 0, wR = 0; for (const [n, ax, w] of it.terms) { const a = N2s(n, useS)[ax], b = NR(n)[ax]; raw += w * (a - b); wD += w * a; wR += w * b; }
       raw *= 100;
       if (it.width && yawComp) raw = 100 * (wD * widthScale - wR); // widths of a turned head: compare at the same (frontal) yaw
       items.push(finish(it, raw));
@@ -490,30 +497,34 @@
       const unit = it.unit || '%', isLocked = locked.has(it.key);
       const bias = (typeof biasT[it.key] === 'number' ? biasT[it.key] : 0) + (slopeT[it.key] || 0) * rc;
       const gcl = v => Math.max(1 / MAX_GAIN_CORRECTION, Math.min(1, typeof v === 'number' ? v : 1));
-      const gLo = gcl(gainT[it.key]), gain = typeof gainS[it.key] === 'number' ? gLo + (gcl(gainS[it.key]) - gLo) * lvl : gLo;
-      const gDec = typeof gainD[it.key] === 'number' ? gcl(gainD[it.key]) : gain; // decisions use the pooled gain the thresholds were tuned with
-      const value = (raw - bias) / gain, tol = (it.tol !== undefined ? it.tol : TOLERANCE[it.key]) * factor * tolMul * gDec / gain;
+      const sn = DF.snapped || {};
+      const isSnapped = (it.key === 'chin_length' && sn.chin) || (it.key === 'jaw_width' && sn.jawLow) || (it.key === 'jaw_width_high' && sn.jawHigh);
+      const gLo = isSnapped ? 0.85 : gcl(gainT[it.key]), gain = isSnapped ? 0.85 : (typeof gainS[it.key] === 'number' ? gLo + (gcl(gainS[it.key]) - gLo) * lvl : gLo);
+      const gDec = isSnapped ? 0.85 : (typeof gainD[it.key] === 'number' ? gcl(gainD[it.key]) : gain); // decisions use the pooled gain the thresholds were tuned with
+      const baseTol = it.tol !== undefined ? it.tol : (isSnapped ? (it.key === 'chin_length' ? 10.0 : 14.5) : TOLERANCE[it.key]);
+      const value = (raw - bias) / gain, tol = baseTol * factor * tolMul * (it.width ? yawWidthMul : 1) * gDec / gain;
       const over = !isLocked && Math.abs(value) > tol;
-      const severity = !over ? 'none' : (it.possibleOnly ? 'possible' : (Math.abs(value) >= 2 * tol ? 'major' : 'minor'));
+      const possOnly = !!it.possibleOnly;
+      const severity = !over ? 'none' : (possOnly ? 'possible' : (Math.abs(value) >= 2 * tol ? 'major' : 'minor'));
       const pos = value > 0, direction = Math.abs(value) < 1e-9 ? null : it.dir[pos ? 1 : 0];
       const item = {
         key: it.key, feature: it.feature, kind: it.kind, unit, value, raw, bias, percent: displayPercent(value, tol), direction, severity, tolerance: tol,
-        flagged: over, locked: isLocked, approximate: !!(it.width && (pose.differs || pose.large)), side: it.side, reliability: it.rel,
+        flagged: over, locked: isLocked, approximate: !!(it.width && (pose.differs || pose.large)), side: it.side, reliability: isSnapped ? 'high' : it.rel,
         points: Array.from(new Set(it.terms.map(x => x[0]))), span: it.span || null, pointData: {}, arrows: [], groupedUnder: null,
         sentence: over || Math.abs(value) > 0 ? { key: it.sentence[pos ? 1 : 0], [unit === 'deg' ? 'd' : 'n']: item_n(value, tol, unit), side: it.side } : null,
-        rankScore: over ? (it.possibleOnly ? -1000 : 0) + Math.abs(value) / tol : 0,
+        rankScore: over ? (possOnly ? -1000 : 0) + Math.abs(value) / tol : 0,
       };
       // arrows: minimum-norm move of the movable points along the term axes that cancels the (bias-corrected) value
       if (it.terms.length && !isLocked) {
         const movW = it.terms.filter(([n]) => it.movable.includes(n)), den = movW.reduce((s, [, , w]) => s + w * w, 0) || 1, per = {};
         const scaleN = unit === '%' ? value / 100 : 0;
         for (const [n, ax, w] of movW) { const e = (per[n] = per[n] || { x: 0, y: 0 }); e[ax] += -scaleN * w / den * (it.arrowK || 1); }
-        for (const n of item.points) item.pointData[n] = { drawing: copy(Dp[n]), reference: copy(Rp[n]), drawingInReference: toRefPx(Dp[n]) };
+        for (const n of item.points) { const pt = Dpt(n, isSnapped); item.pointData[n] = { drawing: copy(pt), reference: copy(Rp[n]), drawingInReference: toRefPx(pt) }; }
         for (const n of Object.keys(per)) {
-          const d = rotateVec(fd, per[n].x * fd.ec * k, per[n].y * fd.ec * k), a = Dp[n], b = { x: a.x + d.x, y: a.y + d.y };
+          const d = rotateVec(fd, per[n].x * fd.ec * k, per[n].y * fd.ec * k), a = Dpt(n, isSnapped), b = { x: a.x + d.x, y: a.y + d.y };
           item.arrows.push({ point: n, drawing: { from: copy(a), to: b }, reference: { from: toRefPx(a), to: toRefPx(b) } });
         }
-      } else for (const n of item.points) if (Dp[n] && Rp[n]) item.pointData[n] = { drawing: copy(Dp[n]), reference: copy(Rp[n]), drawingInReference: toRefPx(Dp[n]) };
+      } else for (const n of item.points) if (Dp[n] && Rp[n]) { const pt = Dpt(n, isSnapped); item.pointData[n] = { drawing: copy(pt), reference: copy(Rp[n]), drawingInReference: toRefPx(pt) }; }
       if (it.key === 'head_tilt') { item.pointData = {}; }
       return item;
     }

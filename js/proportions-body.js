@@ -55,7 +55,8 @@
   // Tap / detector noise model: rms radial error of one point, in head heights (a tap placed with the zoom lens is about 0.5 to 1% of a figure about 7.5 heads tall = 0.055 heads; plain taps 1 to 2% = 0.11 heads, pass opts.tapNoise).
   // Items are only flagged beyond KAPPA x their expected noise (set by the planted-error sweep, see the review document).
   const TAP_NOISE = { manual: 0.055, pose: 0.3 };
-  const KAPPA = 4.5;
+  const KAPPA = 4.5, KAPPA_POSSIBLE = 2.5;
+  const PRIMARY_FAMILIES = new Set(['height', 'legs', 'leg', 'torso', 'shoulder_width', 'hip_width', 'segment', 'reach', 'shoulder_tilt', 'hip_tilt', 'contrapposto', 'limb_angle', 'lean', 'balance']);
 
   // ------------------------------------------------------------------------------------------ small math
   const ok = p => p && Number.isFinite(p.x) && Number.isFinite(p.y);
@@ -365,13 +366,18 @@
       const biasV = typeof biasT[e.tolFamily || family] === 'number' ? biasT[e.tolFamily || family] : (typeof biasT[family] === 'number' ? biasT[family] : 0), gain = Math.max(MIN_GAIN, typeof gainT[family] === 'number' ? gainT[family] : 1);
       const value = (raw - biasV) / gain, base = tolT[e.tolFamily || family] !== undefined ? tolT[e.tolFamily || family] : (tolT[family] !== undefined ? tolT[family] : 1);
       const sd = noiseSd(key, family), floor = base * factor * srcScale * (e.tolMul || 1), tol = Math.max(floor, kappa * sd * factor), isLocked = locked.has(family) || locked.has(key);
-      const approx = !!e.approximate, over = !isLocked && Math.abs(value) > tol;
-      const severity = !over ? 'none' : (e.possibleOnly ? 'possible' : (Math.abs(value) >= 2 * tol ? 'major' : 'minor'));
-      const it = { key, family, section: 'body', kind, unit: unitName, value, raw, tolerance: tol, flagged: over, locked: isLocked, approximate: approx, severity, side: e.side === undefined ? null : e.side, part: e.part || null,
+      const kappaPoss = o.kappaPossible === undefined ? KAPPA_POSSIBLE : o.kappaPossible;
+      const kpEff = Math.min(kappaPoss, kappa * 0.65);
+      const possTol = PRIMARY_FAMILIES.has(family) && !e.possibleOnly && kpEff < kappa ? Math.max(floor * 0.58, kpEff * sd * factor) : tol;
+      const approx = !!e.approximate, overSolid = !isLocked && Math.abs(value) > tol, overPoss = !isLocked && !overSolid && Math.abs(value) > possTol;
+      const over = overSolid || overPoss;
+      const severity = !over ? 'none' : ((e.possibleOnly || overPoss) ? 'possible' : (Math.abs(value) >= 2 * tol ? 'major' : 'minor'));
+      const effTol = overPoss ? possTol : tol;
+      const it = { key, family, section: 'body', kind, unit: unitName, value, raw, tolerance: effTol, solidTolerance: tol, flagged: over, locked: isLocked, approximate: approx, severity, side: e.side === undefined ? null : e.side, part: e.part || null,
         points: e.points || [], span: e.span || null, arrows: e.arrows || [], pointData: {}, sentence: null, groupedUnder: null, reliability: approx ? 'approx' : 'exact',
-        rankScore: over ? Math.abs(value) / tol * WEIGHT * (e.possibleOnly ? RELIABILITY.possible : (approx ? RELIABILITY.approx : RELIABILITY.exact)) : 0 };
+        rankScore: over ? Math.abs(value) / effTol * WEIGHT * ((e.possibleOnly || overPoss) ? RELIABILITY.possible : (approx ? RELIABILITY.approx : RELIABILITY.exact)) : 0 };
       for (const n of it.points) if (D.P[n] && Rp[n]) it.pointData[n] = { drawing: copy(D.P[n]), reference: copy(Rp[n]), drawingInReference: Dm[n] ? copy(Dm[n]) : null };
-      if (e.sentence) it.sentence = e.sentence(value, tol);
+      if (e.sentence) it.sentence = e.sentence(value, effTol);
       items.push(it); return it;
     }
     const arrowTo = (names, vec) => names.map(n => { // arrow on the drawing's point n by drawing-px vector vec

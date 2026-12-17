@@ -144,6 +144,8 @@
     alignRedo: $('#align-redo'),
     alignCount: $('#align-bar .align-count'),
     status: $('.pane-status'), // lives in the Drawing head; docked into the canvas in Overlay
+    prevQuick: $('[data-action="prev-quick"]'),
+    prevBadge: $('#prev-badge'),
   };
 
   // ---------------------------------------------------------------- rendering
@@ -2127,6 +2129,7 @@
         layer.contrast = !layer.contrast;
         break;
       case 'prev':
+      case 'prev-quick':
         if (!prevLayer.hasImage || state.dotFlow) return;
         state.showPrev = !state.showPrev;
         break;
@@ -2241,6 +2244,7 @@
   sharedMore.addEventListener('click', () => {
     sharedExtra.hidden = !sharedExtra.hidden;
     sharedMore.setAttribute('aria-expanded', String(!sharedExtra.hidden));
+    positionAlignBar();
   });
   sharedPanel.addEventListener('click', e => {
     const selector = e.target.closest('[data-edit]');
@@ -2272,6 +2276,7 @@
       // Give Auto its full name in the shared panel.
       if (action === 'auto') $('span', button).textContent = 'Auto align';
     }
+    positionAlignBar();
   }
 
   /** A layer tab was pressed: it becomes the selected image. In Overlay an empty layer can be selected too (to add a photo). */
@@ -2854,9 +2859,16 @@
 
     // Drawing-only alignment tools.
     const t = (action) => $(`[data-action="${action}"]`, toolsEls.drawing);
+    const hasPrev = !!(prevLayer.hasImage || shelf.previous('drawing'));
     t('auto').disabled = !both;
-    t('prev').disabled = !prevLayer.hasImage && !shelf.previous('drawing'); // the ghost is the shelf entry before the active one
+    t('prev').disabled = !hasPrev; // the ghost is the shelf entry before the active one
     setPressed(t('prev'), showingPrev());
+    if (ui.prevQuick) {
+      ui.prevQuick.hidden = !hasPrev;
+      ui.prevQuick.disabled = !hasPrev || !!state.dotFlow;
+      setPressed(ui.prevQuick, showingPrev());
+    }
+    if (ui.prevBadge) ui.prevBadge.hidden = !showingPrev();
     t('file').title = layers.drawing.hasImage ? 'Add a photo from a file (a retake: keeps the alignment)' : 'Add from file';
     syncFlow();
     syncSharedTools();
@@ -2891,8 +2903,10 @@
     const pr = $('.panes').getBoundingClientRect(); // centred on the images, not on the Proportions column
     const strip = ui.overlayBar.hidden ? 0 : ui.overlayBar.offsetHeight + 6;
     const lift = PropUI.bottomInset() ? PropUI.bottomInset() + 6 : strip; // phones: above the bottom sheet
+    const baseBottom = Math.max(8, window.innerHeight - Math.min(ws.bottom, window.innerHeight)) + 8 + lift;
+    const sharedLift = !sharedPanel.hidden ? Math.max(0, window.innerHeight - pr.bottom) + 8 : 0;
     ui.alignBar.style.left = `${pr.left + pr.width / 2}px`;
-    ui.alignBar.style.bottom = `${Math.max(8, window.innerHeight - Math.min(ws.bottom, window.innerHeight)) + 8 + lift}px`;
+    ui.alignBar.style.bottom = `${Math.max(baseBottom, sharedLift)}px`;
     positionToast();
   }
   window.addEventListener('resize', positionAlignBar);
@@ -3057,7 +3071,18 @@
     state, layers, prevLayer, panes, shelf, workspace: $('.workspace'), IS_TOUCH,
     toast, syncUI, requestRender, render, setLayout, setCompareMode, setHidden, scheduleSave, cancelFlow, cancelMatch, closeStrip, setMoreOpen, setTrayOpen,
     snapshotViews, recordUndo, restoreViews, animatePlacements, carried: carriedPlacement, placement, showingPrev, dropSteps, positionAlignBar, syncAlignBar,
+    togglePrev: () => imageAction('drawing', 'prev'),
+    retakeInfo: () => ({
+      index: shelf.ids.drawing.indexOf(shelf.active('drawing')) + 1,
+      total: shelf.count('drawing'),
+      activeId: shelf.active('drawing'),
+      prevId,
+      showingPrev: showingPrev(),
+    }),
   });
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => {}); });
+  }
   for (const slot of SLOTS) panes[slot].measure();
   syncUI();
   requestRender();
